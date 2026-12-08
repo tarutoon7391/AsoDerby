@@ -30,6 +30,21 @@ canvas{display:block}
 #info b{font-size:20px}
 #bar .hostop{display:none;width:100%;text-align:center;font-size:11px;font-weight:800;color:#fff;text-shadow:0 1px 3px rgba(0,0,0,.6)}
 .vsguest #bar .hostop{display:block}
+.jockey #bar .cam,.jockey #skipStr,.jockey #distCamBtn,.jockey #spdBtn{display:none!important}
+#jockey{display:none;position:absolute;inset:0;pointer-events:none;z-index:6}
+.jockey #jockey{display:block}
+#jockey .jsta{position:absolute;right:10px;top:calc(env(safe-area-inset-top) + 62px);display:flex;align-items:center;gap:8px;background:rgba(0,0,0,.55);color:#fff;padding:6px 12px;border-radius:20px;font:700 12px system-ui}
+#jockey .jbar{width:110px;height:10px;border-radius:5px;background:rgba(255,255,255,.2);overflow:hidden}
+#jockey .jbar i{display:block;height:100%;width:100%;background:#34c759;transition:background .3s}
+#jockey .jsta b{min-width:26px;text-align:right}
+#jockey .jstick{position:absolute;left:18px;bottom:calc(env(safe-area-inset-bottom) + 40px);width:120px;height:120px;border-radius:50%;background:rgba(255,255,255,.14);border:2px solid rgba(255,255,255,.4);pointer-events:auto;touch-action:none}
+#jockey .jknob{position:absolute;left:35px;top:35px;width:50px;height:50px;border-radius:50%;background:rgba(255,255,255,.75);box-shadow:0 2px 8px rgba(0,0,0,.4)}
+#jockey .jwhip{position:absolute;right:20px;bottom:calc(env(safe-area-inset-bottom) + 52px);width:96px;height:96px;border-radius:50%;border:3px solid #fff;background:rgba(255,59,48,.75);color:#fff;font:800 20px system-ui;pointer-events:auto;touch-action:none;user-select:none;-webkit-user-select:none}
+#jockey .jwhip.on{background:#ff9f0a;transform:scale(.93)}
+#jockey .jmsg{position:absolute;right:12px;top:calc(env(safe-area-inset-top) + 98px);color:#fff;font:700 12px system-ui;text-shadow:0 1px 3px #000;white-space:nowrap}
+body.jockey #com{bottom:auto;top:calc(env(safe-area-inset-top) + 150px)}
+#jockeyTg{min-width:48px;padding:0 6px;background:#555;color:#fff;font-size:11px;line-height:1.2}
+#jockeyTg.on{background:#c8102e}
 .vsguest #bar .cam,.vsguest #skipStr,.vsguest #distCamBtn,.vsguest #spdBtn{opacity:.45;pointer-events:none}
 #bar{position:fixed;left:0;right:0;bottom:0;padding:10px 8px calc(10px + env(safe-area-inset-bottom));display:flex;flex-wrap:wrap;gap:6px;justify-content:center;background:linear-gradient(transparent,rgba(0,0,0,.55))}
 button{border:0;border-radius:8px;padding:9px 11px;font-size:13px;font-weight:700;background:rgba(255,255,255,.9);color:#123;cursor:pointer;font-family:inherit}
@@ -1380,6 +1395,7 @@ function checkGateVisible() {
 
 let state = 'ready', countT = 0, raceT = 0, doneT = 0, finish = [];
 function resetRace() {
+  stopJockey();
   state = 'ready'; raceT = 0; finish = []; goalFreeze = null; planned = false;
   placeGate(); resetCommentary();
   for (const r of runners) {
@@ -1413,39 +1429,137 @@ function avoidOverlap(dt) {
     const back = A.trav < B.trav ? A : B, front = back === A ? B : A;
     const push = Math.min(need, 3.0 * dt * (1.2 - ds / BODY_L));
     const sb = back === A ? -dir : dir;                // 後ろの馬が相手から離れる向き
-    back.lane += sb * push * 0.75; front.lane -= sb * push * 0.25;
+    const jr = jockey && jockey.r;
+    if (back === jr) front.lane -= sb * push;                       // 自分の馬は押されない(相手がよける)
+    else if (front === jr) back.lane += sb * push;
+    else { back.lane += sb * push * 0.75; front.lane -= sb * push * 0.25; }
     if (back.lane > TW - 1.2 || back.lane < 0.8) front.lane -= sb * push;   // ラチ際なら前の馬が譲る
     A.lane = Math.min(TW - 1.2, Math.max(0.8, A.lane)); B.lane = Math.min(TW - 1.2, Math.max(0.8, B.lane));
   }
+}
+// ===== ジョッキーモード(自分の馬に乗る) =====
+// 見えない「ゴースト」が普段どおりのAIで走り、人気(強さ)どおりの基準になる。自分の馬の速さは
+// ゴーストの速さ × 乗り方(ムチ・押す/抑える・スタミナ切れ)。コーナーで外を回ると遠回り、前に馬がいると詰まる
+const JK = { whip: 0.08, push: 0.02, ease: -0.04, stretch: 0, fade: 0.86, latV: 5.5, whipCost: 2.0, easeRegen: 0.8, curve: 0.25 };
+let jockey = null, jockeyOn = (() => { try { return localStorage.getItem('blockhorse_jockey') === '1'; } catch (e) { return false; } })();
+const jin = { x: 0, y: 0, whip: false, keys: {} };
+function startJockey() {
+  jockey = null;
+  if (!jockeyOn || race.online) return;
+  const slot = Object.keys(ownedSlots).map(Number)[0]; if (slot == null) return;
+  const r = runners[slot];
+  const g = { o: r.o, i: r.i, base: r.base, stamina: r.stamina, kick: r.kick, n1: r.n1, n2: r.n2, lane: r.lane, trav: 0, v: 0, boost: 0 };
+  const T = D / 16.5;                                          // だいたいの走破時間
+  jockey = { r, g, sta: 100, drain: 80 / T, whipT: 0 };       // 普通に乗ればゴール前で少し残るくらい
+  jin.x = jin.y = 0; jin.whip = false;
+  camMode = 'jockey'; lastMode = ''; speed = 1; spdBtn.textContent = '1x';
+  document.body.classList.add('jockey'); updateJockeyHUD();
+}
+function stopJockey() { jockey = null; document.body.classList.remove('jockey'); if (camMode === 'jockey') { camMode = 'com'; lastMode = ''; } }
+const onCurve = s => { s = ((s % LT) + LT) % LT; return (s >= L && s < L + Math.PI * R) || s >= 2 * L + Math.PI * R; };
+function jockeyStep(dt) {
+  const J = jockey, r = J.r, g = J.g;
+  if (!J.started) { J.started = true; g.v = r.v; }               // スタートダッシュは本体と同じ
+  // ゴースト(普通に乗った場合)
+  if (!planned && D - Math.max(g.trav, r.trav) <= 400) planFinish();
+  const gt = aiTarget(g), ga = gt > g.v ? ACC : DEC;
+  g.v += Math.max(-ga * dt, Math.min(ga * dt, gt - g.v)); g.trav += g.v * dt; aiLane(g, dt);
+  // 入力
+  const kx = (jin.keys.ArrowRight || jin.keys.d ? 1 : 0) - (jin.keys.ArrowLeft || jin.keys.a ? 1 : 0);
+  const ky = (jin.keys.ArrowUp || jin.keys.w ? 1 : 0) - (jin.keys.ArrowDown || jin.keys.s ? 1 : 0);
+  const sx = Math.max(-1, Math.min(1, jin.x + kx)), sy = Math.max(-1, Math.min(1, jin.y + ky));
+  const whip = (jin.whip || jin.keys[' ']) && J.sta > 0;
+  // 速さ
+  let mul = 1;
+  if (D - r.trav <= 400) mul += JK.stretch;                   // 直線はムチを使ってこそ伸びる
+  if (sy > 0.35) mul += JK.push * sy; else if (sy < -0.35) mul += JK.ease * -sy;
+  if (whip) mul += JK.whip;
+  if (J.sta <= 0) mul *= JK.fade;                              // スタミナ切れ
+  let target = gt * mul;
+  // 前が壁：すぐ前に馬がいると、その馬より速くは走れない
+  let block = null;
+  for (const o of runners) { if (o === r || o.done) continue; const ds = o.trav - r.trav; if (ds > 0 && ds < BODY_L + 0.8 && Math.abs(o.lane - r.lane) < BODY_W * 0.95) { if (!block || o.trav < block.trav) block = o; } }
+  if (block) target = Math.min(target, block.v);
+  J.blocked = !!block;
+  const acc = target > r.v ? ACC * 1.1 : DEC;
+  r.v += Math.max(-acc * dt, Math.min(acc * dt, target - r.v));
+  // コーナーで外を回ると遠回り(ゴーストの進路より外なら損、内なら得)
+  const f = onCurve(S0 + r.trav) ? 1 - Math.max(-2, Math.min(8, r.lane - g.lane)) / R * JK.curve : 1;
+  r.trav += r.v * f * dt;
+  if (block && r.trav > block.trav - BODY_L) r.trav = block.trav - BODY_L;
+  // 横移動(スティック)
+  if (r.trav > 20) r.lane = Math.min(TW - 1.2, Math.max(0.8, r.lane + sx * JK.latV * dt));
+  // スタミナ
+  let drain = J.drain * ((sy > 0.35 ? 1.8 : sy < -0.35 ? 0.25 : 1) + (whip ? JK.whipCost : 0));
+  if (sy < -0.35 && !whip) drain -= J.drain * JK.easeRegen * -sy;      // 抑えると少し回復
+  J.sta = Math.max(0, Math.min(100, J.sta - drain * dt));
+  J.whipT = whip ? J.whipT + dt : Math.max(0, J.whipT - dt * 2);
+  if (!r.done && r.trav >= D) { r.done = true; r.ft = raceT - (r.trav - D) / Math.max(r.v, 1); finish.push(r); }
+}
+// 画面：スティック・ムチ・スタミナ
+const jockeyEl = document.createElement('div'); jockeyEl.id = 'jockey';
+jockeyEl.innerHTML = `<div class="jsta"><span>🏇 スタミナ</span><div class="jbar"><i></i></div><b></b></div>
+  <div class="jstick"><div class="jknob"></div></div><button class="jwhip">ムチ</button><div class="jmsg"></div>`;
+appEl.appendChild(jockeyEl);
+const jBar = jockeyEl.querySelector('.jbar i'), jNum = jockeyEl.querySelector('.jsta b'), jMsg = jockeyEl.querySelector('.jmsg');
+const jStick = jockeyEl.querySelector('.jstick'), jKnob = jockeyEl.querySelector('.jknob'), jWhip = jockeyEl.querySelector('.jwhip');
+function updateJockeyHUD() {
+  if (!jockey) return;
+  const s = jockey.sta; jBar.style.width = s + '%'; jBar.style.background = s > 50 ? '#34c759' : s > 20 ? '#ff9f0a' : '#ff3b30'; jNum.textContent = Math.round(s);
+  jMsg.textContent = state === 'count' ? 'スティック左右で進路／↑押す ↓溜める・ムチでスパート' : jockey.blocked ? '前が壁！横に出そう' : s <= 0 ? 'スタミナ切れ…' : '';
+  jWhip.classList.toggle('on', !!(jin.whip || jin.keys[' ']) && s > 0);
+}
+{
+  let sid = null;
+  const setStick = e => { const b = jStick.getBoundingClientRect(), cx = b.left + b.width / 2, cy = b.top + b.height / 2, R0 = b.width / 2;
+    let dx = (e.clientX - cx) / R0, dy = (e.clientY - cy) / R0; const m = Math.hypot(dx, dy); if (m > 1) { dx /= m; dy /= m; }
+    jin.x = dx; jin.y = -dy; jKnob.style.transform = `translate(${dx * R0 * 0.6}px,${dy * R0 * 0.6}px)`; };
+  jStick.addEventListener('pointerdown', e => { sid = e.pointerId; jStick.setPointerCapture(sid); setStick(e); e.preventDefault(); });
+  jStick.addEventListener('pointermove', e => { if (e.pointerId === sid) setStick(e); });
+  const end = e => { if (e.pointerId !== sid) return; sid = null; jin.x = jin.y = 0; jKnob.style.transform = ''; };
+  jStick.addEventListener('pointerup', end); jStick.addEventListener('pointercancel', end);
+  jWhip.addEventListener('pointerdown', e => { jin.whip = true; e.preventDefault(); });
+  for (const ev of ['pointerup', 'pointercancel', 'pointerleave']) jWhip.addEventListener(ev, () => { jin.whip = false; });
+  addEventListener('keydown', e => { if (!jockey) return; jin.keys[e.key.length === 1 ? e.key.toLowerCase() : e.key] = true; if (e.key === ' ' || e.key.startsWith('Arrow')) e.preventDefault(); });
+  addEventListener('keyup', e => { jin.keys[e.key.length === 1 ? e.key.toLowerCase() : e.key] = false; });
+}
+// AIの目標速度(騎乗中の馬の「ゴースト」もこれで走る)
+function aiTarget(r) {
+  const rem = D - r.trav, st = STYLE[r.o.style];
+  const n = Math.sin(raceT * 0.37 + r.n1) * 0.5 + Math.sin(raceT * 0.91 + r.n2) * 0.5;
+  if (r.boost) return r.boost;
+  if (r.trav < (MAKURI[r.o.style] ? MAKURI[r.o.style].from : 600)) return cruise(r) * st[0] * (1 + 0.012 * n);
+  if (rem > 400) return cruise(r) * st[1] * (1 + 0.012 * n);
+  return lateV(r) * (1 + 0.012 * n);
+}
+// AIの進路(少しずつ内へ。まくりは外を回る)
+function aiLane(r, dt) {
+  if (r.trav > 150) {
+    let lt = 1.2 + r.i * 1.0;
+    const mk = MAKURI[r.o.style];
+    if (mk && r.trav > mk.from - 30 && D - r.trav > 250) lt += mk.out;
+    lt = Math.min(TW - 1.6, Math.max(1.0, lt));
+    r.lane += (lt - r.lane) * Math.min(1, dt * (mk ? mk.k : 0.15));
+  }
+  r.lane = Math.min(TW - 1.2, Math.max(0.8, r.lane));
 }
 function simStep(dt) {
   if (state === 'paddock') { paddockStep(dt); return; }
   if (state === 'race' || state === 'done') raceT += dt;
   for (const r of runners) {
+    if (jockey && r === jockey.r && (state === 'race' || state === 'done') && !r.done) { jockeyStep(dt); continue; }   // 自分が乗っている馬
     let target = 0;
     if (state === 'race' || state === 'done') {
       if (r.done) target = r === finish[0] ? 7.5 : 5;   // 1着馬はウイニングラン
       else {
-        const rem = D - r.trav, st = STYLE[r.o.style];
-        if (!planned && rem <= 400) planFinish();          // 先頭が直線に入ったら着順どおりにゴールさせる
-        const n = Math.sin(raceT * 0.37 + r.n1) * 0.5 + Math.sin(raceT * 0.91 + r.n2) * 0.5;
-        if (r.boost) target = r.boost;
-        else if (r.trav < (MAKURI[r.o.style] ? MAKURI[r.o.style].from : 600)) target = cruise(r) * st[0] * (1 + 0.012 * n);
-        else if (rem > 400) target = cruise(r) * st[1] * (1 + 0.012 * n);
-        else target = lateV(r) * (1 + 0.012 * n);
+        if (!planned && D - r.trav <= 400) planFinish();   // 先頭が直線に入ったら着順どおりにゴールさせる
+        target = aiTarget(r);
       }
     }
     const acc = target > r.v ? ACC : DEC;
     r.v += Math.max(-acc * dt, Math.min(acc * dt, target - r.v));
     r.trav += r.v * dt;
-    if (r.trav > 150) {
-      let lt = 1.2 + r.i * 1.0;                                            // 少しずつ内へ
-      const mk = MAKURI[r.o.style];
-      if (mk && r.trav > mk.from - 30 && D - r.trav > 250) lt += mk.out;    // まくりは外を回る
-      lt = Math.min(TW - 1.6, Math.max(1.0, lt));                          // 内ラチ〜外ラチの内側に収める
-      r.lane += (lt - r.lane) * Math.min(1, dt * (mk ? mk.k : 0.15));
-    }
-    r.lane = Math.min(TW - 1.2, Math.max(0.8, r.lane));
+    aiLane(r, dt);
     if (!r.done && r.trav >= D && state !== 'ready') {
       r.done = true; r.ft = raceT - (r.trav - D) / Math.max(r.v, 1); finish.push(r);
     }
@@ -1489,7 +1603,9 @@ function updateCamera(dt) {
 
   const winner = finish[0];
   const sinceWin = winner ? raceT - winner.ft : -1;
+  if (jockey) updateJockeyHUD();
   let mode = camMode;
+  if (jockey && state !== 'paddock') mode = winner && finish.includes(jockey.r) && raceT - jockey.r.ft > 2.5 ? 'win' : 'jockey';   // 騎乗中は自分の馬の真後ろ
   // 実況モード：名前を呼ばれている間だけその馬を映す。それ以外・最後の直線以降はオートと同じ
   if (mode === 'com' && (state !== 'race' || D - lead.trav < 400 || winner || !comFocus)) mode = 'auto';
   if (mode === 'auto') {
@@ -1503,6 +1619,10 @@ function updateCamera(dt) {
   if (state === 'paddock') mode = 'paddock';
   if (mode === 'com' && (state === 'ready' || state === 'count')) mode = 'start';   // ゲート内はスタート用カメラで
   let pos, look, fov, snap = mode !== lastMode;
+  if (mode === 'jockey') {
+    const r = jockey.r;
+    pos = v3(tp(S0 + r.trav - 6.2, r.lane), 3.1); look = v3(tp(S0 + r.trav + 9, r.lane), 1.9); fov = 58;
+  } else
   if (mode === 'paddock') {
     const r = runners[focusH];
     if (focusH !== lastFocus) { lastFocus = focusH; snap = true; }
@@ -1562,7 +1682,7 @@ function updateCamera(dt) {
 
   if (snap) { camPos.copy(pos); camLook.copy(look); }
   else if (direct) { camPos.copy(pos); camLook.copy(look); }
-  else if (mode === 'com' || mode === 'side' || mode === 'chase' || mode === 'win') { camPos.copy(pos); camLook.copy(look); }   // 選んだ馬を常に画面中央に   // カメラは固定、呼ばれた馬を常に画面中央に
+  else if (mode === 'com' || mode === 'side' || mode === 'chase' || mode === 'win' || mode === 'jockey') { camPos.copy(pos); camLook.copy(look); }   // 選んだ馬を常に画面中央に   // カメラは固定、呼ばれた馬を常に画面中央に
   else {
     camPos.lerp(pos, 1 - Math.exp(-dt * 3));
     camLook.lerp(look, 1 - Math.exp(-dt * 6));
@@ -1838,11 +1958,12 @@ function planFinish() {
   const blow = Math.random() < 0.04 ? 3 + Math.random() * 3 : 1;
   for (let k = 1; k < N_HORSE; k++) gaps.push(gaps[k - 1] + (k === 1 ? (0.05 + Math.random() * 0.35 + dom * (0.6 + Math.random() * 0.8)) * blow : 0.03 + Math.random() * 0.45));
   race.margin = gaps[1];                                                 // 1〜2着の予定の差(秒)。実況で使う
-  const lead = Math.max(...runners.map(r => r.trav));
+  const RR = h => jockey && h === jockey.r.i ? jockey.g : runners[h];   // 騎乗中の馬の枠は「ふつうに乗った場合」のゴーストで決める
+  const lead = Math.max(...planOrder.map(h => RR(h).trav));
   let T0 = raceT + (D - lead) / 18;
-  planOrder.forEach((h, k) => { const r = runners[h]; T0 = Math.max(T0, raceT + runTime(r.v, vmax(r), D - r.trav) - gaps[k] + 0.05); });
+  planOrder.forEach((h, k) => { const r = RR(h); T0 = Math.max(T0, raceT + runTime(r.v, vmax(r), D - r.trav) - gaps[k] + 0.05); });
   planOrder.forEach((h, k) => {
-    const r = runners[h], rem = D - r.trav, goal = T0 + gaps[k] - raceT;
+    const r = RR(h), rem = D - r.trav, goal = T0 + gaps[k] - raceT;
     let lo = 5, hi = vmax(r);
     for (let n = 0; n < 50; n++) { const m = (lo + hi) / 2; if (runTime(r.v, m, rem) > goal) lo = m; else hi = m; }
     r.boost = hi;
@@ -1944,6 +2065,7 @@ function renderBet() {
     <div class="u"><button data-u="-1">◀</button><b>${yenU(unit())}</b><button data-u="1">▶</button></div>
     <div class="tot">${slip.length}点<br><b>${yen(total)}</b></div>
     <button data-undo ${history.length ? '' : 'disabled'}>↶</button>
+    ${!race.online && Object.keys(ownedSlots).length ? `<button id="jockeyTg" class="${jockeyOn ? 'on' : ''}">🏇騎乗<br>${jockeyOn ? 'ON' : 'OFF'}</button>` : ''}
     <button id="buyGo" class="main" ${race.online && online.waiting ? 'disabled' : ''}>${race.online ? (online.waiting ? '待機中…' : slip.length ? '購入して<br>待機' : '見送って<br>待機') : slip.length ? '購入して<br>スタート' : '見送って<br>スタート'}</button>
   </div>
   ${money < 100 && !slip.length ? '<button id="refill" class="refill">所持金を10,000円に戻す</button>' : ''}`;
@@ -1978,7 +2100,9 @@ betSheet.addEventListener('click', ev => {
   else if (el.id === 'buyGo') {
     if (race.online) { if (!online.waiting) { money -= slipTotal(); saveMoney(); online.waiting = true; if (sock) sock.emit('ready'); } renderBet(); return; }
     money -= slipTotal(); saveMoney(); closeBet();
-    resetRace(); state = 'count'; countT = [7.6, 7.6, 7.6, 9.8, 9.8, 11.8, 11.8, 14][baseC(CLASSES.indexOf(race.cls))] || 7.6; return;
+    resetRace(); state = 'count'; countT = [7.6, 7.6, 7.6, 9.8, 9.8, 11.8, 11.8, 14][baseC(CLASSES.indexOf(race.cls))] || 7.6; startJockey(); return;
+  }
+  else if (el.id === 'jockeyTg') { jockeyOn = !jockeyOn; try { localStorage.setItem('blockhorse_jockey', jockeyOn ? '1' : '0'); } catch (e) {}
   }
   else if (el.id === 'refill') { money = 10000; saveMoney(); }
   else return;
@@ -2028,6 +2152,7 @@ function hits(type, h, o) {         // o: 着順(馬番index配列)
   }
 }
 function settle() {
+  stopJockey();
   settled = true; ticketsOpen = false; ticketBtn.classList.remove('on'); renderTickets();
   speed = 1; spdBtn.textContent = '1x';                    // レース終了時は必ず等速に戻す
   const o = finish.map(r => r.i), top3 = o.slice(0, 3);
@@ -2071,7 +2196,7 @@ function updateHUD(dt, order, lead) {
   if (!show) { pickEl.style.display = 'none'; document.documentElement.style.setProperty('--pickH', '0px'); return; }
   const list = state === 'done' || finish.length ? [...finish, ...order.filter(r => !r.done)] : order;
   curOrder = list.map(r => r.i); if (ticketsOpen) renderTickets();
-  skipStrBtn.style.display = state === 'race' && D - lead.trav > 430 ? '' : 'none';
+  skipStrBtn.style.display = state === 'race' && D - lead.trav > 430 && !jockey ? '' : 'none';
   const pv = (camMode === 'side' || camMode === 'chase') && ['count', 'race', 'done'].includes(state);
   if (pv !== (pickEl.style.display === 'flex')) renderPicker();
   document.documentElement.style.setProperty('--pickH', pv ? '50px' : '0px');
@@ -3923,7 +4048,7 @@ function preRaceCommentary() {
 const LATE = /差し|追込|直線一気|まくり/;
 function straightCommentary(order, rem, g) {
   const L = order[0], S = order[1], T = order[2], n = order.length;
-  const fin = r => planOrder.indexOf(r.i);                // 最終着順(0=1着)。着順はスタート時点で決まっている
+  const fin = r => jockey && r === jockey.r ? runners.filter(o => o !== r && (o.done || o.trav > r.trav)).length : planOrder.indexOf(r.i);   // 騎乗中の馬は乗り方次第なので今の位置で                // 最終着順(0=1着)。着順はスタート時点で決まっている
   const st = com.st || (com.st = { lead: L.i, out: new Set(), solo: false, surged: new Set(), battleT: -99, soloT: raceT, fillT: raceT, faded: false, held: false });
   // 同じ言い回しが続かないよう、直近に使った文は避けて選ぶ
   const sayS = (arr, o, prio = 2, exp = 2.6) => {
