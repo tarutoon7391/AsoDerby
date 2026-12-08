@@ -1323,6 +1323,7 @@ const STYLE = { '逃げ': [1.025, 1.0, 0.979], '先行': [1.01, 1.0, 1.0], '差�
   '超大逃げ': [1.17, 1.04, 0.95],   // 直線入口で2番手に約80m差
   '超まくり': [0.94, 1.21, 1.0],    // 400m過ぎから大外を回って最後方→先頭集団まで
   '超直線一気': [0.88, 0.95, 1.1],  // 直線入口で約100m後方の超最後方
+  'フリー': [1, 1, 1],              // 騎乗中の基準(ずっと一定ペース。仕掛けはプレイヤー次第)
 };
 const SPECIAL = new Set(['大逃げ', 'まくり', '直線一気']);
 const SUPER = new Set(['超大逃げ', '超まくり', '超直線一気']);
@@ -1400,7 +1401,7 @@ function checkGateVisible() {
 
 let state = 'ready', countT = 0, raceT = 0, doneT = 0, finish = [];
 function resetRace() {
-  stopJockey();
+  stopJockey(); for (const x of runners) x.jk = false;
   state = 'ready'; raceT = 0; finish = []; goalFreeze = null; planned = false;
   placeGate(); resetCommentary();
   for (const r of runners) {
@@ -1445,7 +1446,7 @@ function avoidOverlap(dt) {
 // ===== ジョッキーモード(自分の馬に乗る) =====
 // 見えない「ゴースト」が普段どおりのAIで走り、人気(強さ)どおりの基準になる。自分の馬の速さは
 // ゴーストの速さ × 乗り方(ムチ・押す/抑える・スタミナ切れ)。コーナーで外を回ると遠回り、前に馬がいると詰まる
-const JK = { whip: 0.08, push: 0.02, ease: -0.04, stretch: 0, fade: 0.86, latV: 5.5, whipCost: 2.0, easeRegen: 0.8, curve: 0.25 };
+const JK = { whip: 0.08, push: 0.03, ease: -0.04, stretch: 0, fade: 0.86, latV: 5.5, whipCost: 2.0, easeRegen: 0.8, curve: 0.25 };
 let jockey = null, jockeyOn = (() => { try { return localStorage.getItem('blockhorse_jockey') === '1'; } catch (e) { return false; } })();
 const jin = { x: 0, y: 0, whip: false, keys: {} };
 function startJockey() {
@@ -1453,7 +1454,8 @@ function startJockey() {
   if (!jockeyOn || race.online) return;
   const slot = Object.keys(ownedSlots).map(Number)[0]; if (slot == null) return;
   const r = runners[slot];
-  const g = { o: r.o, i: r.i, base: r.base, stamina: r.stamina, kick: r.kick, n1: r.n1, n2: r.n2, lane: r.lane, trav: 0, v: 0, boost: 0 };
+  for (const x of runners) x.jk = false; r.jk = true;
+  const g = { o: { ...r.o, style: 'フリー' }, i: r.i, base: r.base, stamina: r.stamina, kick: r.kick, n1: r.n1, n2: r.n2, lane: r.lane, trav: 0, v: 0, boost: 0 };
   const T = D / 16.5;                                          // だいたいの走破時間
   // 能力差：自分の馬が他の一番強い馬の何倍強いか(対数)。強いほどスタミナが持ち、バテても崩れにくい
   const others = wt.filter((w, k) => k !== slot), edge = Math.max(0, Math.log((wt[slot] || 1) / Math.max(1e-9, ...others)));
@@ -1474,7 +1476,7 @@ function jockeyStep(dt) {
   const gt = aiTarget(g), ga = gt > g.v ? ACC : DEC;
   g.v += Math.max(-ga * dt, Math.min(ga * dt, gt - g.v)); g.trav += g.v * dt; aiLane(g, dt);
   if (J.auto) {                                                // スキップ中：普通に乗ったのと同じ(スタミナも普通どおりだけ減る)
-    r.v = g.v * 0.996; r.trav += r.v * dt; aiLane(r, dt); J.blocked = false;   // 詰まらない分ほんの少しだけ控えめ
+    r.v = g.v * 0.996; r.trav += r.v * dt; r.lane += (g.lane - r.lane) * Math.min(1, dt * 0.3); J.blocked = false;   // 詰まらない分ほんの少しだけ控えめ
     J.sta = Math.max(0, J.sta - J.drain * dt); return;
   }
   // 入力
@@ -1488,7 +1490,7 @@ function jockeyStep(dt) {
   let spB = 0;
   if (J.spurt && J.sta > 0) {
     const rate = J.sta / Math.max(0.5, rem / Math.max(r.v, 10));
-    spB = Math.max(0, Math.min(JK.whip * 1.6, JK.whip * (rate - J.drain) / (J.drain * JK.whipCost)));
+    spB = Math.max(0, Math.min(JK.whip * 3, JK.whip * (rate - J.drain) / (J.drain * JK.whipCost)));
   }
   J.spB = spB;
   // 速さ
@@ -4243,8 +4245,9 @@ function genCommentary(order) {
     // 勝ち方で言い回しを変える。「差し切り」は差し・追込の馬が直線で後ろから突っ込んで勝ったときだけ
     const ent = com.st && com.st.entry ? com.st.entry[w.i] : 0, ledIn = com.st && com.st.lead === w.i;
     const cameFrom = ent >= 2 || (com.st && com.st.surged.has(w.i));
-    const wl = /差し|追込|直線一気/.test(w.o.style) && cameFrom ? (/追込|直線一気/.test(w.o.style) && ent >= 5 ? CT.winOikomi.concat(CT.winSashi) : CT.winSashi)
-      : ledIn ? (/大逃げ/.test(w.o.style) ? CT.winOoni : /逃げ/.test(w.o.style) ? CT.winNige.concat(CT.winHold) : CT.winHold)
+    const ws = w.jk ? (ent >= 5 ? '追込' : ent >= 2 ? '差し' : ledIn ? '逃げ' : '先行') : w.o.style;   // 騎乗した馬は実際の位置どりで
+    const wl = /差し|追込|直線一気/.test(ws) && cameFrom ? (/追込|直線一気/.test(ws) && ent >= 5 ? CT.winOikomi.concat(CT.winSashi) : CT.winSashi)
+      : ledIn ? (/大逃げ/.test(ws) ? CT.winOoni : /逃げ/.test(ws) ? CT.winNige.concat(CT.winHold) : CT.winHold)
       : CT.win;
     let t = close ? fill(pk(CT.photo), { a: nm(w) }) : fill(pk(wl), { a: nm(w) });
     const mb = (race.margin || 0) * 17 / BASHIN;                         // 着差(馬身)のめやす
