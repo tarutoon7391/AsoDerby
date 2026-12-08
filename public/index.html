@@ -41,7 +41,9 @@ body:not(.jockey) [data-cam=jockey]{display:none!important}
 #jockey .jknob{position:absolute;left:35px;top:35px;width:50px;height:50px;border-radius:50%;background:rgba(255,255,255,.75);box-shadow:0 2px 8px rgba(0,0,0,.4)}
 #jockey .jwhip{position:absolute;right:20px;bottom:calc(env(safe-area-inset-bottom) + 128px);width:96px;height:96px;border-radius:50%;border:3px solid #fff;background:rgba(255,59,48,.75);color:#fff;font:800 20px system-ui;pointer-events:auto;touch-action:none;user-select:none;-webkit-user-select:none}
 #jockey .jwhip.on{background:#ff9f0a;transform:scale(.93)}
-#jockey .jwhip.off{opacity:.35}
+#jockey .jwhip.off,#jockey .jhold.off{opacity:.35}
+#jockey .jhold{position:absolute;right:122px;bottom:calc(env(safe-area-inset-bottom) + 140px);width:66px;height:66px;border-radius:50%;border:3px solid #fff;background:rgba(10,132,255,.75);color:#fff;font:800 12px system-ui;white-space:nowrap;padding:0;pointer-events:auto;touch-action:none;user-select:none;-webkit-user-select:none}
+#jockey .jhold.on{background:#5ac8fa;transform:scale(.93)}
 #jockey .jspurt{position:absolute;right:30px;bottom:calc(env(safe-area-inset-bottom) + 236px);width:80px;height:80px;border-radius:50%;border:3px solid #ffd60a;background:rgba(120,60,0,.8);color:#ffd60a;font:800 12px/1.2 system-ui;white-space:nowrap;pointer-events:auto;touch-action:none;user-select:none;-webkit-user-select:none;animation:jsp 0.8s ease-in-out infinite alternate}
 #jockey .jspurt.on{background:#ffd60a;color:#7a2e00;animation:none}
 @keyframes jsp{from{transform:scale(1)}to{transform:scale(1.08);box-shadow:0 0 18px #ffd60a}}
@@ -1446,9 +1448,9 @@ function avoidOverlap(dt) {
 // ===== ジョッキーモード(自分の馬に乗る) =====
 // 見えない「ゴースト」が普段どおりのAIで走り、人気(強さ)どおりの基準になる。自分の馬の速さは
 // ゴーストの速さ × 乗り方(ムチ・押す/抑える・スタミナ切れ)。コーナーで外を回ると遠回り、前に馬がいると詰まる
-const JK = { whip: 0.08, push: 0.03, ease: -0.04, stretch: 0, fade: 0.86, latV: 5.5, whipCost: 2.0, easeRegen: 0.8, curve: 0.25 };
+const JK = { whip: 0.08, push: 0.03, ease: -0.04, stretch: 0, fade: 0.86, latV: 5.5, whipCost: 2.0, easeRegen: 0.8, curve: 0.25, hold: -0.12, holdRegen: 1.5 };
 let jockey = null, jockeyOn = (() => { try { return localStorage.getItem('blockhorse_jockey') === '1'; } catch (e) { return false; } })();
-const jin = { x: 0, y: 0, whip: false, keys: {} };
+const jin = { x: 0, y: 0, whip: false, hold: false, keys: {} };
 function startJockey() {
   jockey = null;
   if (!jockeyOn || race.online) return;
@@ -1461,7 +1463,7 @@ function startJockey() {
   const others = wt.filter((w, k) => k !== slot), edge = Math.max(0, Math.log((wt[slot] || 1) / Math.max(1e-9, ...others)));
   const soft = 1 / (1 + edge * 0.4);
   jockey = { r, g, sta: 100, drain: 80 / T / (1 + edge * 0.12), whipT: 0, edge, soft };   // 普通に乗ればゴール前で少し残るくらい
-  jin.x = jin.y = 0; jin.whip = false;
+  jin.x = jin.y = 0; jin.whip = jin.hold = false;
   camMode = 'jockey'; lastMode = ''; speed = 1; spdBtn.textContent = '1x'; syncCamBtns();
   document.body.classList.add('jockey'); updateJockeyHUD();
 }
@@ -1485,7 +1487,8 @@ function jockeyStep(dt) {
   const sx = Math.max(-1, Math.min(1, jin.x + kx)), sy = Math.max(-1, Math.min(1, jin.y + ky));
   const rem = D - r.trav;
   if (J.spurtReq && rem <= 400) J.spurt = true;
-  const whip = !J.spurt && (jin.whip || jin.keys[' ']) && J.sta > 0;
+  const hold = !J.spurt && (jin.hold || jin.keys.q || jin.keys.Control);   // 抑える：がくんと下げる
+  const whip = !J.spurt && !hold && (jin.whip || jin.keys[' ']) && J.sta > 0;
   // ラストスパート：残りのスタミナをゴールまでで使い切るように、ムチと同じ効率で速さに変える
   let spB = 0;
   if (J.spurt && J.sta > 0) {
@@ -1496,7 +1499,8 @@ function jockeyStep(dt) {
   // 速さ
   let mul = 1;
   if (rem <= 400) mul += JK.stretch;                          // 直線はムチを使ってこそ伸びる
-  if (!J.spurt) { if (sy > 0.35) mul += JK.push * sy; else if (sy < -0.35) mul += JK.ease * J.soft * -sy; }
+  if (hold) mul += JK.hold;
+  else if (!J.spurt) { if (sy > 0.35) mul += JK.push * sy; else if (sy < -0.35) mul += JK.ease * J.soft * -sy; }
   if (whip) mul += JK.whip;
   mul += spB;
   mul += Math.min(0.04, J.edge * 0.003);                       // 格上の馬は地力の分だけ余裕がある
@@ -1523,8 +1527,9 @@ function jockeyStep(dt) {
   if (r.trav > 20) r.lane = Math.min(TW - 1.2, Math.max(0.8, r.lane + sx * JK.latV * dt));
   // スタミナ
   let drain = J.spurt ? J.drain * (1 + spB / JK.whip * JK.whipCost)
+    : hold ? -J.drain * JK.holdRegen
     : J.drain * ((sy > 0.35 ? 1.8 : sy < -0.35 ? 0.25 : 1) + (whip ? JK.whipCost : 0));
-  if (!J.spurt && sy < -0.35 && !whip) drain -= J.drain * JK.easeRegen * -sy;      // 抑えると少し回復
+  if (!J.spurt && !hold && sy < -0.35 && !whip) drain -= J.drain * JK.easeRegen * -sy;      // 抑えると少し回復
   J.sta = Math.max(0, Math.min(100, J.sta - drain * dt));
   J.whipT = whip ? J.whipT + dt : Math.max(0, J.whipT - dt * 2);
   if (!r.done && r.trav >= D) { r.done = true; r.ft = raceT - (r.trav - D) / Math.max(r.v, 1); finish.push(r); }
@@ -1532,10 +1537,12 @@ function jockeyStep(dt) {
 // 画面：スティック・ムチ・スタミナ
 const jockeyEl = document.createElement('div'); jockeyEl.id = 'jockey';
 jockeyEl.innerHTML = `<div class="jsta"><span>🏇 スタミナ</span><div class="jbar"><i></i></div><b></b></div>
-  <div class="jstick"><div class="jknob"></div></div><button class="jwhip">ムチ</button><button class="jspurt">ラスト<br>スパート</button><div class="jmsg"></div>`;
+  <div class="jstick"><div class="jknob"></div></div><button class="jwhip">ムチ</button><button class="jhold">抑える</button><button class="jspurt">ラスト<br>スパート</button><div class="jmsg"></div>`;
 appEl.appendChild(jockeyEl);
 const jBar = jockeyEl.querySelector('.jbar i'), jNum = jockeyEl.querySelector('.jsta b'), jMsg = jockeyEl.querySelector('.jmsg');
-const jSpurt = jockeyEl.querySelector('.jspurt');
+const jSpurt = jockeyEl.querySelector('.jspurt'), jHold = jockeyEl.querySelector('.jhold');
+jHold.addEventListener('pointerdown', e => { jin.hold = true; e.preventDefault(); });
+for (const ev of ['pointerup', 'pointercancel', 'pointerleave']) jHold.addEventListener(ev, () => { jin.hold = false; });
 jSpurt.addEventListener('pointerdown', e => { e.preventDefault(); if (jockey && D - jockey.r.trav <= 400) jockey.spurtReq = true; });
 const jStick = jockeyEl.querySelector('.jstick'), jKnob = jockeyEl.querySelector('.jknob'), jWhip = jockeyEl.querySelector('.jwhip');
 function updateJockeyHUD() {
@@ -1547,6 +1554,8 @@ function updateJockeyHUD() {
   jSpurt.style.display = canSp || J.spurt ? '' : 'none';
   jSpurt.classList.toggle('on', !!J.spurt); jSpurt.innerHTML = J.spurt ? 'スパート<br>中！' : 'ラスト<br>スパート';
   jWhip.classList.toggle('off', !!J.spurt);
+  jHold.classList.toggle('off', !!J.spurt);
+  jHold.classList.toggle('on', !J.spurt && !!(jin.hold || jin.keys.q || jin.keys.Control));
   jWhip.classList.toggle('on', !J.spurt && !!(jin.whip || jin.keys[' ']) && s > 0);
   if (state === 'race' && !J.spurt && canSp && !jMsg.textContent) jMsg.textContent = '直線！ラストスパートで使い切れ';
 }
